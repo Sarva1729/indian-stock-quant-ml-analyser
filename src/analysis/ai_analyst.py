@@ -226,26 +226,43 @@ def generate_ai_stock_analysis(
             return f"*Ollama unavailable ({exc}) — showing Built-in Synthesizer:*\n\n{fallback}", "Built-in Fallback"
 
     if backend == "Google Gemini (Free Tier API)":
-        key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "")
-        chosen_model = model_name or "gemini-2.5-flash"
+        key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
         if key:
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen_model}:generateContent?key={key}"
-                resp = requests.post(
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                    timeout=25,
-                )
-                resp.raise_for_status()
-                cands = resp.json().get("candidates", [])
-                if cands:
-                    parts = cands[0].get("content", {}).get("parts", [])
-                    text = "".join(p.get("text", "") for p in parts).strip()
-                    if text:
-                        return text, f"Gemini Free ({chosen_model})"
-            except Exception as exc:
-                fallback = synthesize_builtin_analysis(detail, trade_plan, news_summary, ml_summary, beginner_mode, user_question)
-                return f"*Gemini API error ({exc}) — showing Built-in Synthesizer:*\n\n{fallback}", "Built-in Fallback"
+            headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+            is_vertex_express = key.startswith("AQ.")
+            candidate_models: List[str] = []
+            for m in (model_name.strip(), "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+                if m and m not in candidate_models:
+                    candidate_models.append(m)
+
+            last_err = ""
+            for mod in candidate_models:
+                if is_vertex_express:
+                    url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{mod}:generateContent"
+                    payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+                else:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
+                    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+
+                try:
+                    resp = requests.post(url, headers=headers, json=payload, timeout=25)
+                    if resp.status_code == 404:
+                        last_err = f"404 Not Found for model '{mod}'"
+                        continue
+                    resp.raise_for_status()
+                    cands = resp.json().get("candidates", [])
+                    if cands:
+                        parts = cands[0].get("content", {}).get("parts", [])
+                        text = "".join(p.get("text", "") for p in parts).strip()
+                        if text:
+                            mode_lbl = "Vertex Express" if is_vertex_express else "Gemini Free"
+                            return text, f"{mode_lbl} ({mod})"
+                except Exception as exc:
+                    last_err = str(exc).split("?")[0]
+                    break
+
+            fallback = synthesize_builtin_analysis(detail, trade_plan, news_summary, ml_summary, beginner_mode, user_question)
+            return f"*Gemini API error ({last_err or 'No model responded'}) — showing Built-in Synthesizer:*\n\n{fallback}", "Built-in Fallback"
 
     if backend in ("Groq (Free Tier API)", "OpenRouter (Free Models)"):
         is_groq = backend.startswith("Groq")
