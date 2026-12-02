@@ -8,7 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-from src.config import SQLITE_DB_FILE
+import src.config as _cfg
+
+SQLITE_DB_FILE = getattr(_cfg, "SQLITE_DB_FILE", _cfg.DATA_DIR / "analyser.db")
 
 
 @contextmanager
