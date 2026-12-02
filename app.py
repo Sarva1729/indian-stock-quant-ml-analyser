@@ -389,11 +389,11 @@ def main() -> None:
             with st.expander("Free API Key (Optional)", expanded=True):
                 ai_api_key = st.text_input("API Key (or set env var)", type="password")
                 default_mod = (
-                    "gemini-2.5-flash"
+                    "auto"
                     if "Gemini" in ai_backend
                     else ("llama-3.3-70b-versatile" if "Groq" in ai_backend else "meta-llama/llama-3.3-70b-instruct:free")
                 )
-                ai_model_name = st.text_input("Model ID", value=default_mod)
+                ai_model_name = st.text_input("Model ID", value=default_mod, help="Use 'auto' for Gemini to auto-discover the newest active Flash model for your key.")
 
         st.divider()
         st.subheader("💰 Risk & Stock Focus")

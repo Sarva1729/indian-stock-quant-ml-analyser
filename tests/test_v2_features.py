@@ -123,50 +123,61 @@ def test_gemini_routing_and_key_sanitization(monkeypatch):
     captured = []
 
     class _FakeResp:
-        def __init__(self, status_code, payload):
+        def __init__(self, status_code, payload, reason="OK"):
             self.status_code = status_code
             self._payload = payload
-
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise RuntimeError(f"{self.status_code} Error?key=SECRET")
+            self.ok = status_code < 400
+            self.reason = reason
 
         def json(self):
             return self._payload
 
+    def _fake_get(url, headers=None, timeout=10):
+        # Simulate AI Studio listing active models for AIza/AQ AI Studio keys,
+        # and 403 for Vertex-only AQ key.
+        if headers and headers.get("x-goog-api-key") == "AQ.VERTEX_ONLY":
+            return _FakeResp(403, {}, "Forbidden")
+        return _FakeResp(
+            200,
+            {
+                "models": [
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                ]
+            },
+        )
+
     def _fake_post(url, headers=None, json=None, timeout=25):
         captured.append((url, headers))
-        if "gemini-2.5-flash" in url and "aiplatform" not in url:
-            return _FakeResp(404, {})
         return _FakeResp(200, {"candidates": [{"content": {"parts": [{"text": "Bullish setup"}]}}]})
 
+    monkeypatch.setattr(ai_mod.requests, "get", _fake_get)
     monkeypatch.setattr(ai_mod.requests, "post", _fake_post)
 
-    # 1. AQ. key -> Vertex Express endpoint with header auth
+    # 1. AQ. Google AI Studio key -> discovers gemini-3.5-flash-lite on generativelanguage
     txt1, used1 = generate_ai_stock_analysis(
         backend="Google Gemini (Free Tier API)",
         detail={"Symbol": "RELIANCE", "Price": 1400.0},
         trade_plan={"entry_zone": "1390-1405", "stop_loss": 1350.0, "target_1": 1500.0},
         news_summary={"sentiment_label": "NEUTRAL", "catalysts": [], "scored_items": []},
-        api_key="AQ.FAKE_EXPRESS_KEY",
+        api_key="AQ.AISTUDIO_NEW_KEY",
     )
     assert txt1 == "Bullish setup"
-    assert "Vertex Express" in used1
-    assert "aiplatform.googleapis.com" in captured[0][0]
+    assert used1 == "Gemini Free (gemini-3.5-flash-lite)"
+    assert "generativelanguage.googleapis.com" in captured[0][0]
     assert "key=" not in captured[0][0]
-    assert captured[0][1]["x-goog-api-key"] == "AQ.FAKE_EXPRESS_KEY"
+    assert captured[0][1]["x-goog-api-key"] == "AQ.AISTUDIO_NEW_KEY"
 
-    # 2. AIza key -> generativelanguage endpoint, falls back on 404 to next model
+    # 2. AQ. Vertex-only key (403 on /v1beta/models) -> routes to Vertex Express
     captured.clear()
     txt2, used2 = generate_ai_stock_analysis(
         backend="Google Gemini (Free Tier API)",
         detail={"Symbol": "TCS", "Price": 4000.0},
         trade_plan={"entry_zone": "3980-4010", "stop_loss": 3900.0, "target_1": 4200.0},
         news_summary={"sentiment_label": "NEUTRAL", "catalysts": [], "scored_items": []},
-        api_key="AIzaFAKE_STUDIO_KEY",
+        api_key="AQ.VERTEX_ONLY",
     )
     assert txt2 == "Bullish setup"
-    assert "Gemini Free" in used2
-    assert len(captured) >= 2
-    assert "generativelanguage.googleapis.com" in captured[0][0]
-    assert captured[0][1]["x-goog-api-key"] == "AIzaFAKE_STUDIO_KEY"
+    assert "Vertex Express" in used2
+    assert "aiplatform.googleapis.com" in captured[0][0]
+    assert captured[0][1]["x-goog-api-key"] == "AQ.VERTEX_ONLY"

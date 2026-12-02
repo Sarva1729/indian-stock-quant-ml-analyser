@@ -184,6 +184,46 @@ def synthesize_builtin_analysis(
     )
 
 
+def _discover_gemini_models(headers: Dict[str, str], preferred: str = "") -> tuple[List[str], Optional[int]]:
+    """Query Google AI Studio /v1beta/models to find active generateContent text models."""
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models", headers=headers, timeout=10)
+        if r.status_code != 200:
+            return [], r.status_code
+        models = r.json().get("models", [])
+        usable: List[str] = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(m.get("name", "")).replace("models/", "").strip()
+            low = name.lower()
+            if not name or any(bad in low for bad in ("embedding", "tts", "imagen", "veo", "audio", "robotics", "aqa")):
+                continue
+            usable.append(name)
+
+        # Rank: user preferred -> newest flash -> flash-latest -> any gemini
+        def _rank(n: str) -> tuple:
+            low = n.lower()
+            is_pref = 0 if (preferred and preferred.lower() != "auto" and low == preferred.lower()) else 1
+            is_flash = 0 if "flash" in low else 1
+            is_exp = 1 if ("exp" in low or "preview" in low) else 0
+            return (is_pref, is_flash, is_exp, -len(n), n)
+
+        # Sort newest flash candidates first
+        flash_first = sorted(usable, key=_rank)
+        # Keep preferred first even if not in list (will naturally 404 and move to discovered ones)
+        ordered: List[str] = []
+        if preferred and preferred.lower() != "auto":
+            ordered.append(preferred)
+        for cand in flash_first:
+            if cand not in ordered:
+                ordered.append(cand)
+        return ordered[:6], 200
+    except Exception:
+        return [], None
+
+
 def generate_ai_stock_analysis(
     backend: str,
     detail: Dict[str, Any],
@@ -229,37 +269,55 @@ def generate_ai_stock_analysis(
         key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
         if key:
             headers = {"Content-Type": "application/json", "x-goog-api-key": key}
-            is_vertex_express = key.startswith("AQ.")
-            candidate_models: List[str] = []
-            for m in (model_name.strip(), "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
-                if m and m not in candidate_models:
-                    candidate_models.append(m)
+            pref = model_name.strip()
+            discovered, list_status = _discover_gemini_models(headers, preferred=pref)
 
+            # Fallback static candidates if model listing wasn't allowed
+            defaults = ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash"]
+            candidate_models: List[str] = list(discovered)
+            if not candidate_models:
+                for m in ([pref] if (pref and pref.lower() != "auto") else []) + defaults:
+                    if m not in candidate_models:
+                        candidate_models.append(m)
+
+            # Use AI Studio unless /v1beta/models explicitly rejected key with 401/403 (Vertex Express)
+            use_vertex_first = list_status in (401, 403) and key.startswith("AQ.")
             last_err = ""
+
             for mod in candidate_models:
-                if is_vertex_express:
+                if use_vertex_first:
                     url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{mod}:generateContent"
                     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+                    mode_lbl = "Vertex Express"
                 else:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
                     payload = {"contents": [{"parts": [{"text": prompt}]}]}
+                    mode_lbl = "Gemini Free"
 
                 try:
                     resp = requests.post(url, headers=headers, json=payload, timeout=25)
-                    if resp.status_code == 404:
-                        last_err = f"404 Not Found for model '{mod}'"
+                    if resp.status_code in (404, 400):
+                        last_err = f"{resp.status_code} for '{mod}'"
                         continue
-                    resp.raise_for_status()
+                    if not resp.ok:
+                        err_msg = ""
+                        try:
+                            err_msg = resp.json().get("error", {}).get("message", "")
+                        except Exception:
+                            pass
+                        last_err = f"HTTP {resp.status_code}: {err_msg or resp.reason}"
+                        if resp.status_code in (401, 403):
+                            break
+                        continue
                     cands = resp.json().get("candidates", [])
                     if cands:
                         parts = cands[0].get("content", {}).get("parts", [])
                         text = "".join(p.get("text", "") for p in parts).strip()
                         if text:
-                            mode_lbl = "Vertex Express" if is_vertex_express else "Gemini Free"
                             return text, f"{mode_lbl} ({mod})"
                 except Exception as exc:
                     last_err = str(exc).split("?")[0]
-                    break
+                    continue
 
             fallback = synthesize_builtin_analysis(detail, trade_plan, news_summary, ml_summary, beginner_mode, user_question)
             return f"*Gemini API error ({last_err or 'No model responded'}) — showing Built-in Synthesizer:*\n\n{fallback}", "Built-in Fallback"
