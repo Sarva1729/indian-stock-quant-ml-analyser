@@ -8,12 +8,23 @@ An interactive Indian equity analysis, multi-technique stock selection, live new
 - **Free AI Stock Analyst**: Auto-detects **Local Ollama** (free/private), supports free-tier cloud APIs (**Google Gemini Flash**, **Groq**, **OpenRouter `:free`**), and includes a built-in zero-cost **Quant & News Synthesizer** fallback.
 - **Beginner Guided Mode & Risk Guardrails**: Plain-English *"Why This Stock?"* verdicts, Red-Flag warnings (*Extended/Chase Risk, Falling Knife, Low Liquidity, Earnings <=5D*), Interactive Glossary, and a built-in **Paper Trading Journal**.
 - **Robust 6-Pillar Scoring & MTF Confluence**: Weekly + Daily Multi-Timeframe alignment, Anchored VWAP, Volume Profile POC, NSE Delivery % integration, and Sector-Relative Fundamental scoring.
-- **Single-Stock & Cross-Sectional Panel ML**: 4-model walk-forward ensemble (`LightGBM`, `XGBoost`, `Random Forest`, `Ridge`) plus a unified **Cross-Sectional Panel LightGBM Ranker** predicting excess return vs Nifty 50 and Triple-Barrier `2R` hit probability.
+- **Single-Stock & Cross-Sectional Panel ML**: 4-model walk-forward ensemble (`LightGBM`, `XGBoost`, `Random Forest`, `Ridge`) with **Isotonic/Sigmoid Probability Calibration**, **Per-Prediction TreeSHAP Waterfall** attribution, a **GMM Market Regime Engine** (`LOW-VOL BULL` / `HIGH-VOL CHOP` / `BEAR STRESS`), and a unified **Cross-Sectional Panel LightGBM Ranker**.
+- **Decoupled FastAPI Backend, SQLite Store, IST Scheduler & Alerts**: REST API (`src/api/server.py`) with built-in pre/post-market IST scheduler, multi-channel **Telegram / Webhook / Email** alert engine (`src/alerts/notifier.py`), **Docker / Docker Compose**, and **GitHub Actions CI**.
 
 ## Quick Start
 ```powershell
 cd C:\Users\User\.gemini\antigravity\scratch\nifty200_analyser
 .\.venv\Scripts\streamlit.exe run app.py
+```
+
+## Run Decoupled FastAPI + IST Scheduler
+```powershell
+.\.venv\Scripts\uvicorn.exe src.api.server:app --host 0.0.0.0 --port 8000
+```
+
+## Docker Compose (UI + API + Scheduler)
+```bash
+docker compose up --build
 ```
 
 ## Automated Daily Scan CLI

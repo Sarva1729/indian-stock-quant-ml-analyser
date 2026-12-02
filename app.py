@@ -11,6 +11,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from src.alerts.notifier import evaluate_and_dispatch_alerts, get_recent_alerts
 from src.analysis.ai_analyst import generate_ai_stock_analysis, get_available_ai_backends
 from src.analysis.indicators import compute_indicators, compute_volume_profile_poc, find_support_resistance
 from src.analysis.news_sentiment import analyze_stock_news
@@ -37,9 +38,15 @@ from src.data.nse_data import fetch_fii_dii_activity, fetch_nse_symbol_microstru
 from src.data.synthetic import generate_synthetic_universe_data
 from src.data.universe import add_custom_ticker, load_universe
 from src.data.watchlist import add_to_watchlist, load_watchlist, remove_from_watchlist
-from src.ml.backtester import run_portfolio_rotation_backtest, run_single_stock_backtest
+from src.ml.backtester import (
+    compute_nse_statutory_bps,
+    run_portfolio_rotation_backtest,
+    run_quant_score_portfolio_backtest,
+    run_single_stock_backtest,
+)
 from src.ml.panel_model import load_prediction_audit, log_ml_prediction, train_panel_ranker
 from src.ml.predictor import scan_ml_candidates, train_and_predict
+from src.ml.regime import detect_market_regime
 from src.ui.charts import (
     plot_backtest_equity,
     plot_candlestick_analysis,
@@ -49,6 +56,7 @@ from src.ui.charts import (
     plot_pillar_radar,
     plot_sector_rotation,
     plot_sector_rrg,
+    plot_shap_waterfall,
 )
 
 st.set_page_config(
@@ -487,6 +495,16 @@ def main() -> None:
                 safe_picks = int((scored_df["Red Flags"] == "None").sum())
                 _render_kpi_card("Clean Setups", f"{safe_picks}", "No red-flag entry warnings", True)
 
+        regime_res = detect_market_regime(nifty50_df, vix_df)
+        reg_emoji = "🟢" if regime_res.current_regime == "LOW-VOL BULL" else ("🟡" if regime_res.current_regime == "HIGH-VOL CHOP" else "🔴")
+        st.markdown(
+            f"**{reg_emoji} Market Regime Engine (GMM)**: `{regime_res.current_regime}` • "
+            f"**Sizing Multiplier**: `{regime_res.position_size_mult:.2f}x ({regime_res.risk_mode})` • "
+            f"Probs: Bull `{regime_res.regime_probs.get('LOW-VOL BULL', 0)}%` | "
+            f"Chop `{regime_res.regime_probs.get('HIGH-VOL CHOP', 0)}%` | "
+            f"Bear `{regime_res.regime_probs.get('BEAR STRESS', 0)}%`"
+        )
+
         if beginner_mode:
             st.info(
                 "🌱 **Market Pulse Guide**: When **>55%** of stocks are above their 200-DMA and **India VIX < 17**, trend-following breakouts work best. When breadth drops below 40%, focus only on top leaders or stay cautious."
@@ -910,10 +928,13 @@ def main() -> None:
             m4.metric("80% Confidence Band", f"₹{ml_res.lower_80_price:,.0f} – ₹{ml_res.upper_80_price:,.0f}")
             m5.metric("OOS Dir Acc / IC", f"{ml_res.oos_metrics['dir_acc_pct']:.1f}%", f"IC {ml_res.oos_metrics['ic']:+.3f}")
 
-            g1, g2 = st.columns([1.5, 1.0])
+            g1, g2 = st.columns([1.4, 1.0])
             with g1:
                 st.plotly_chart(plot_ml_forecast_fan(ohlcv_map[selected_symbol], ml_res), width="stretch")
             with g2:
+                st.plotly_chart(plot_shap_waterfall(ml_res.shap_contributions, selected_symbol), width="stretch")
+
+            with st.expander("Global Feature Importance (Split Attribution)", expanded=False):
                 st.plotly_chart(plot_feature_importance(ml_res.feature_importance, "Top Single-Stock ML Drivers"), width="stretch")
 
         st.divider()
@@ -985,7 +1006,11 @@ def main() -> None:
         st.subheader("📉 Realistic Strategy & Portfolio Backtester")
         bt_mode = st.radio(
             "Backtest Mode",
-            ["Single-Stock Strategy Backtest", "Universe Momentum Rotation Portfolio"],
+            [
+                "Single-Stock Strategy Backtest",
+                "Universe Momentum Rotation Portfolio",
+                "Multi-Factor Quant Portfolio (Survivorship-Guarded)",
+            ],
             horizontal=True,
         )
 
@@ -997,7 +1022,8 @@ def main() -> None:
                 ["Multi-Technique Quant", "SuperTrend + EMA200", "Mean Reversion Swing", "ML Walk-Forward Signal"],
             )
             atr_sl = b3.slider("Trailing ATR Stop (0 = Off)", 0.0, 3.0, 1.5, 0.5)
-            cost_bps = b4.number_input("Cost (bps / side)", min_value=0.0, max_value=100.0, value=DEFAULT_TRANSACTION_COST_BPS, step=5.0)
+            deliv_bps = compute_nse_statutory_bps("delivery")
+            cost_bps = b4.number_input("NSE Delivery Cost (bps / side)", min_value=0.0, max_value=100.0, value=deliv_bps, step=1.0)
 
             if st.button("▶️ Run Realistic Backtest (Next-Open Fill)", type="primary"):
                 with st.spinner(f"Backtesting {bt_strat} on {bt_sym}..."):
@@ -1032,18 +1058,28 @@ def main() -> None:
             top_k = p1.slider("Holdings (Top K)", 5, 30, 10, 5)
             reb_days = p2.selectbox("Rebalance Days", [10, 21, 42, 63], index=1)
             lookback = p3.selectbox("Momentum Lookback", [21, 63, 126], index=1)
-            cost_bps_p = p4.number_input("Cost (bps/side)", min_value=0.0, max_value=100.0, value=DEFAULT_TRANSACTION_COST_BPS, step=5.0, key="port_cost")
+            deliv_bps_p = compute_nse_statutory_bps("delivery")
+            cost_bps_p = p4.number_input("NSE Cost (bps/side)", min_value=0.0, max_value=100.0, value=deliv_bps_p, step=1.0, key="port_cost")
 
-            if st.button("▶️ Run Portfolio Rotation Simulation", type="primary"):
-                with st.spinner("Simulating cross-sectional portfolio rotation..."):
-                    p_res = run_portfolio_rotation_backtest(
-                        ohlcv_map=ohlcv_map,
-                        benchmark_df=nifty50_df,
-                        top_k=top_k,
-                        rebalance_days=reb_days,
-                        lookback_days=lookback,
-                        cost_bps=float(cost_bps_p),
-                    )
+            if st.button("▶️ Run Portfolio Simulation", type="primary"):
+                with st.spinner("Simulating survivorship-guarded portfolio rotation..."):
+                    if bt_mode.startswith("Multi-Factor"):
+                        p_res = run_quant_score_portfolio_backtest(
+                            ohlcv_map=ohlcv_map,
+                            benchmark_df=nifty50_df,
+                            top_k=top_k,
+                            rebalance_days=reb_days,
+                            cost_bps=float(cost_bps_p),
+                        )
+                    else:
+                        p_res = run_portfolio_rotation_backtest(
+                            ohlcv_map=ohlcv_map,
+                            benchmark_df=nifty50_df,
+                            top_k=top_k,
+                            rebalance_days=reb_days,
+                            lookback_days=lookback,
+                            cost_bps=float(cost_bps_p),
+                        )
                     st.session_state["last_port_bt"] = p_res
 
             p_res = st.session_state.get("last_port_bt")
@@ -1145,6 +1181,21 @@ def main() -> None:
             if st.button("🧹 Clear Disk Cache", width="stretch"):
                 deleted = clear_all_cache()
                 st.success(f"Cleared {deleted} cached files.")
+
+        st.divider()
+        st.subheader("🔔 Automated Alert Engine (SQLite + Telegram / Webhook / Email)")
+        al1, al2 = st.columns([1.2, 1.5])
+        dispatch_ext = al1.checkbox("Dispatch to Telegram/Webhook/Email (via env vars)", value=False)
+        if al2.button("🔔 Evaluate Watchlist, Paper Stops & Breakouts Now", width="stretch"):
+            new_alerts = evaluate_and_dispatch_alerts(scored_df, ohlcv_map, dispatch_external=dispatch_ext)
+            if new_alerts:
+                st.success(f"Logged {len(new_alerts)} new alerts!")
+            else:
+                st.info("No new deduplicated alerts triggered right now.")
+
+        recent_alerts = get_recent_alerts(limit=25)
+        if recent_alerts:
+            st.dataframe(pd.DataFrame(recent_alerts)[["alert_date", "symbol", "alert_type", "message", "channel"]], hide_index=True)
 
 
 if __name__ == "__main__":

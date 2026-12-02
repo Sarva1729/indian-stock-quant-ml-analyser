@@ -397,6 +397,26 @@ def plot_feature_importance(fi_df: pd.DataFrame, title: str = "Top ML Feature Dr
     return fig
 
 
+def plot_shap_waterfall(shap_df: pd.DataFrame, symbol: str) -> go.Figure:
+    """Plot per-prediction TreeSHAP contributions showing bullish vs bearish drivers."""
+    sub = shap_df.iloc[::-1].copy()
+    colors = np.where(sub["SHAP Impact %"] >= 0, _GREEN, _RED)
+    fig = go.Figure(
+        go.Bar(
+            x=sub["SHAP Impact %"],
+            y=sub["Feature"],
+            orientation="h",
+            marker_color=colors,
+            text=[f"{v:+.2f}%" for v in sub["SHAP Impact %"]],
+            textposition="auto",
+        )
+    )
+    _base_layout(fig, f"{symbol} — Per-Prediction TreeSHAP Drivers", height=400)
+    fig.add_vline(x=0, line_color="rgba(255,255,255,0.35)", line_width=1)
+    fig.update_xaxes(title_text="Return Contribution (%)")
+    return fig
+
+
 def plot_backtest_equity(equity_df: pd.DataFrame, title: str) -> go.Figure:
     fig = make_subplots(
         rows=2,

@@ -9,8 +9,31 @@ import numpy as np
 import pandas as pd
 
 from src.analysis.indicators import compute_indicators
-from src.config import DEFAULT_TRANSACTION_COST_BPS
+from src.config import DEFAULT_TRANSACTION_COST_BPS, NSE_DELIVERY_STATUTORY_BPS
 from src.ml.predictor import train_and_predict
+
+
+def compute_nse_statutory_bps(
+    mode: str = "delivery",
+    brokerage_bps: float = 0.0,
+    slippage_bps: float = 5.0,
+) -> float:
+    """Compute realistic one-way effective NSE transaction cost in basis points.
+
+    Delivery: STT (10 bps/side) + Stamp (1.5 bps buy -> 0.75 avg) + Exchange/SEBI + 18% GST + slippage.
+    Intraday: STT (2.5 bps sell -> 1.25 avg) + Stamp (0.3 bps buy -> 0.15 avg) + Exchange/SEBI + GST + slippage.
+    """
+    exch_sebi = NSE_DELIVERY_STATUTORY_BPS["exchange_bps"] + NSE_DELIVERY_STATUTORY_BPS["sebi_bps"]
+    gst_mult = 1.18
+    if mode == "intraday":
+        stt = 1.25
+        stamp = 0.15
+    else:
+        stt = NSE_DELIVERY_STATUTORY_BPS["stt_bps"]
+        stamp = NSE_DELIVERY_STATUTORY_BPS["stamp_buy_bps"] * 0.5
+
+    total_bps = stt + stamp + (brokerage_bps + exch_sebi) * gst_mult + slippage_bps
+    return round(float(total_bps), 2)
 
 
 @dataclass
@@ -272,10 +295,10 @@ def run_portfolio_rotation_backtest(
     if len(close_series) < top_k:
         raise ValueError("Not enough stocks with sufficient history for portfolio rotation backtest.")
 
-    prices = pd.DataFrame(close_series).sort_index().ffill()
-    # Keep last ~2.5 years of common aligned dates
-    prices = prices.tail(min(len(prices), 630)).dropna(axis=1, thresh=int(len(prices.tail(630)) * 0.85))
-    prices = prices.bfill().ffill()
+    prices = pd.DataFrame(close_series).sort_index()
+    # Keep last ~2.5 years without backfilling pre-listing prices (prevents lookahead/survivorship leak)
+    prices = prices.tail(min(len(prices), 630))
+    valid_counts = prices.expanding().count()
 
     daily_rets = prices.pct_change().fillna(0.0)
     mom_score = prices.pct_change(lookback_days)
@@ -288,8 +311,8 @@ def run_portfolio_rotation_backtest(
     current_holdings: List[str] = []
     for i in range(start_idx, len(dates)):
         if (i - start_idx) % rebalance_days == 0:
-            # Rank stocks above 200-EMA by 3M momentum
-            uptrend_mask = prices.iloc[i] > ema_200.iloc[i]
+            active_mask = prices.iloc[i].notna() & (valid_counts.iloc[i] >= 200)
+            uptrend_mask = active_mask & (prices.iloc[i] > ema_200.iloc[i])
             scores = mom_score.iloc[i][uptrend_mask].dropna().sort_values(ascending=False)
             current_holdings = list(scores.head(top_k).index)
         if current_holdings:
@@ -331,6 +354,114 @@ def run_portfolio_rotation_backtest(
 
     return BacktestResult(
         strategy_name=f"Top-{top_k} Nifty 200 Momentum Rotation ({rebalance_days}D)",
+        equity_curve=equity_curve,
+        metrics=metrics,
+        trades=pd.DataFrame(),
+    )
+
+
+def run_quant_score_portfolio_backtest(
+    ohlcv_map: Dict[str, pd.DataFrame],
+    benchmark_df: Optional[pd.DataFrame] = None,
+    top_k: int = 10,
+    rebalance_days: int = 21,
+    min_turnover_cr: float = 10.0,
+    cost_bps: Optional[float] = None,
+) -> BacktestResult:
+    """Backtest historical multi-factor Quant Rank (Trend + Timing + Flow + Momentum) across active universe."""
+    eff_cost = cost_bps if cost_bps is not None else compute_nse_statutory_bps("delivery")
+    valid_syms = [s for s, df in ohlcv_map.items() if len(df) >= 220]
+    if len(valid_syms) < top_k:
+        raise ValueError("Not enough stocks with >=220 bars for Quant Score portfolio backtest.")
+
+    close_panel = pd.DataFrame({s: ohlcv_map[s]["Close"] for s in valid_syms}).sort_index()
+    vol_panel = pd.DataFrame({s: ohlcv_map[s]["Volume"] for s in valid_syms}).sort_index()
+
+    # Use trailing ~2.5 years without pre-listing backfill
+    close_panel = close_panel.tail(min(len(close_panel), 630))
+    vol_panel = vol_panel.reindex(close_panel.index).fillna(0.0)
+    active_counts = close_panel.expanding().count()
+
+    daily_rets = close_panel.pct_change().fillna(0.0)
+    turnover_cr = (close_panel * vol_panel).rolling(20, min_periods=5).mean() / 1e7
+
+    # Vectorized multi-factor score panel (Trend + Momentum + RSI Sweet-Spot + RVOL)
+    ema21 = close_panel.ewm(span=21, adjust=False).mean()
+    ema50 = close_panel.ewm(span=50, adjust=False).mean()
+    ema200 = close_panel.ewm(span=200, adjust=False).mean()
+
+    delta = close_panel.diff()
+    gain = delta.clip(lower=0.0).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    loss = (-delta).clip(lower=0.0).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    rsi = 100.0 - (100.0 / (1.0 + gain / loss.replace(0, np.nan)))
+
+    rvol = vol_panel / vol_panel.rolling(20, min_periods=5).mean().replace(0, np.nan)
+    mom63 = close_panel.pct_change(63)
+    mom21 = close_panel.pct_change(21)
+
+    trend_pts = (
+        (close_panel > ema200).astype(float) * 20.0
+        + (ema50 > ema200).astype(float) * 15.0
+        + (close_panel > ema21).astype(float) * 10.0
+    )
+    timing_pts = np.where((rsi >= 42.0) & (rsi <= 65.0), 20.0, np.where(rsi < 42.0, 12.0, 6.0))
+    flow_pts = np.clip((rvol - 0.7) * 12.0, 0.0, 15.0)
+    mom_pts = mom63.rank(axis=1, pct=True) * 12.0 + mom21.rank(axis=1, pct=True) * 8.0
+    quant_panel = trend_pts + timing_pts + flow_pts + mom_pts
+
+    dates = close_panel.index
+    start_idx = 205
+    weights = pd.DataFrame(0.0, index=dates, columns=close_panel.columns)
+    holdings: List[str] = []
+
+    for i in range(start_idx, len(dates)):
+        if (i - start_idx) % rebalance_days == 0:
+            eligible = (
+                close_panel.iloc[i].notna()
+                & (active_counts.iloc[i] >= 200)
+                & (turnover_cr.iloc[i] >= min_turnover_cr)
+                & (close_panel.iloc[i] > ema200.iloc[i])
+            )
+            ranked = quant_panel.iloc[i][eligible].dropna().sort_values(ascending=False)
+            if ranked.empty:
+                # Fallback to any liquid active stocks if entire market below 200DMA
+                liq_only = close_panel.iloc[i].notna() & (active_counts.iloc[i] >= 200)
+                ranked = quant_panel.iloc[i][liq_only].dropna().sort_values(ascending=False)
+            holdings = list(ranked.head(top_k).index)
+        if holdings:
+            weights.loc[dates[i], holdings] = 1.0 / len(holdings)
+
+    exec_weights = weights.shift(1).iloc[start_idx:].fillna(0.0)
+    sub_rets = daily_rets.iloc[start_idx:]
+    turnover = exec_weights.diff().abs().sum(axis=1).fillna(0.0) / 2.0
+    costs = turnover * 2.0 * (eff_cost / 10_000.0)
+    port_ret = (exec_weights * sub_rets).sum(axis=1) - costs
+
+    if benchmark_df is not None and not benchmark_df.empty:
+        bench_ret = benchmark_df["Close"].reindex(sub_rets.index).ffill().pct_change().fillna(0.0)
+        bench_label = "Nifty 50"
+    else:
+        bench_ret = sub_rets.mean(axis=1)
+        bench_label = "Universe Equal-Weight"
+
+    port_eq = (1.0 + port_ret).cumprod() * 100.0
+    bench_eq = (1.0 + bench_ret).cumprod() * 100.0
+    dd = (port_eq / port_eq.cummax() - 1.0) * 100.0
+
+    equity_curve = pd.DataFrame(
+        {
+            f"Top-{top_k} Multi-Factor Quant": port_eq,
+            bench_label: bench_eq,
+            "Drawdown %": dd,
+        },
+        index=sub_rets.index,
+    )
+    metrics = _compute_perf_metrics(port_ret, bench_ret)
+    metrics["num_rebalances"] = int((len(sub_rets) // rebalance_days) + 1)
+    metrics["statutory_cost_bps"] = eff_cost
+
+    return BacktestResult(
+        strategy_name=f"Top-{top_k} Multi-Factor Quant Portfolio ({rebalance_days}D | {eff_cost} bps)",
         equity_curve=equity_curve,
         metrics=metrics,
         trades=pd.DataFrame(),

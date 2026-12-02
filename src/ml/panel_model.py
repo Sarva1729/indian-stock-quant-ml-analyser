@@ -11,8 +11,9 @@ import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier, LGBMRegressor
 from scipy.stats import spearmanr
+from sklearn.calibration import CalibratedClassifierCV
 
-from src.config import PREDICTION_LOG_FILE
+from src.data.store import list_predictions, upsert_prediction
 from src.ml.features import build_feature_matrix
 
 
@@ -166,9 +167,9 @@ def train_panel_ranker(
     q80 = val_eval["pred"].quantile(0.80)
     top_q_alpha = float((np.exp(val_eval[val_eval["pred"] >= q80]["actual"].mean()) - 1.0) * 100.0)
 
-    # Refit regressor & triple-barrier classifier on full panel for live ranking
+    # Refit regressor & calibrated triple-barrier classifier on full panel for live ranking
     reg.fit(panel[feature_cols], panel["target_alpha"])
-    clf = LGBMClassifier(
+    base_clf = LGBMClassifier(
         n_estimators=180,
         learning_rate=0.04,
         num_leaves=25,
@@ -179,10 +180,23 @@ def train_panel_ranker(
         verbose=-1,
         n_jobs=1,
     )
-    clf.fit(panel[feature_cols], panel["target_tb"].astype(int))
+    y_tb = panel["target_tb"].astype(int)
+    if y_tb.nunique() == 2 and int(y_tb.value_counts().min()) >= 20 and len(panel) >= 150:
+        clf = CalibratedClassifierCV(base_clf, method="sigmoid", cv=3)
+    else:
+        clf = base_clf
+    clf.fit(panel[feature_cols], y_tb)
 
     live_alpha_log = np.clip(reg.predict(latest_panel[feature_cols]), -0.25, 0.25)
     live_tb_prob = clf.predict_proba(latest_panel[feature_cols])[:, 1] * 100.0
+
+    # Per-stock TreeSHAP top positive/negative driver
+    shap_matrix = reg.predict(latest_panel[feature_cols], pred_contrib=True)[:, :-1]
+    top_drivers: List[str] = []
+    for row_vals in shap_matrix:
+        idx_max = int(np.argmax(np.abs(row_vals)))
+        impact_pct = (np.exp(row_vals[idx_max]) - 1.0) * 100.0
+        top_drivers.append(f"{feature_cols[idx_max]} ({impact_pct:+.2f}%)")
 
     rankings = pd.DataFrame(
         {
@@ -190,6 +204,7 @@ def train_panel_ranker(
             "Current Price": np.round(latest_panel["Current Price"], 2),
             f"Panel {horizon}D Alpha %": np.round((np.exp(live_alpha_log) - 1.0) * 100.0, 2),
             "2R Target Hit Prob %": np.round(live_tb_prob, 1),
+            "Top SHAP Driver": top_drivers,
         }
     )
     rankings["Panel ML Score"] = np.round(
@@ -223,51 +238,33 @@ def train_panel_ranker(
     )
 
 
-def log_ml_prediction(symbol: str, horizon: int, current_price: float, predicted_price: float, prob_up: float) -> None:
-    """Persist live ML predictions so accuracy can be audited later."""
-    logs: List[Dict[str, Any]] = []
-    if PREDICTION_LOG_FILE.exists():
-        try:
-            with open(PREDICTION_LOG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                logs = data
-        except Exception:
-            logs = []
-
-    today = datetime.now().strftime("%Y-%m-%d")
-    # Avoid duplicate log for same symbol+horizon+day
-    logs = [x for x in logs if not (x.get("date") == today and x.get("symbol") == symbol and x.get("horizon") == horizon)]
-    logs.append(
-        {
-            "date": today,
-            "symbol": symbol,
-            "horizon": horizon,
-            "entry_price": round(current_price, 2),
-            "predicted_price": round(predicted_price, 2),
-            "predicted_return_pct": round(((predicted_price / current_price) - 1.0) * 100.0, 2) if current_price else 0.0,
-            "prob_up_pct": round(prob_up, 1),
-        }
+def log_ml_prediction(
+    symbol: str,
+    horizon: int,
+    current_price: float,
+    predicted_price: float,
+    prob_up: float,
+    model_type: str = "ensemble",
+) -> None:
+    """Persist live ML predictions to SQLite operational store so accuracy can be audited later."""
+    upsert_prediction(
+        symbol=symbol,
+        horizon=horizon,
+        entry_price=current_price,
+        predicted_price=predicted_price,
+        prob_up_pct=prob_up,
+        model_type=model_type,
     )
-    PREDICTION_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(PREDICTION_LOG_FILE, "w", encoding="utf-8") as f:
-        json.dump(logs[-200:], f, indent=2)
 
 
 def load_prediction_audit(ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None) -> pd.DataFrame:
-    """Load prediction log and compare against latest actual prices."""
-    if not PREDICTION_LOG_FILE.exists():
+    """Load prediction audit log from SQLite and compare against latest actual prices."""
+    logs = list_predictions(limit=200)
+    if not logs:
         return pd.DataFrame()
-    try:
-        with open(PREDICTION_LOG_FILE, "r", encoding="utf-8") as f:
-            logs = json.load(f)
-        if not logs:
-            return pd.DataFrame()
-        df = pd.DataFrame(logs)
-        if ohlcv_map:
-            latest_px = {sym: float(ohlcv["Close"].iloc[-1]) for sym, ohlcv in ohlcv_map.items() if not ohlcv.empty}
-            df["Current Price"] = df["symbol"].map(latest_px)
-            df["Realized %"] = np.round(((df["Current Price"] / df["entry_price"]) - 1.0) * 100.0, 2)
-        return df.iloc[::-1].reset_index(drop=True)
-    except Exception:
-        return pd.DataFrame()
+    df = pd.DataFrame(logs)
+    if ohlcv_map:
+        latest_px = {sym: float(ohlcv["Close"].iloc[-1]) for sym, ohlcv in ohlcv_map.items() if not ohlcv.empty}
+        df["Current Price"] = df["symbol"].map(latest_px)
+        df["Realized %"] = np.round(((df["Current Price"] / df["entry_price"]) - 1.0) * 100.0, 2)
+    return df

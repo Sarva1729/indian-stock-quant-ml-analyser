@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier, LGBMRegressor
 from scipy.stats import spearmanr
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
@@ -37,6 +38,7 @@ class MLForecastResult:
     oos_metrics: Dict[str, float]
     oos_frame: pd.DataFrame
     feature_importance: pd.DataFrame
+    shap_contributions: pd.DataFrame
     forecast_path: pd.DataFrame
     signal_label: str
 
@@ -240,10 +242,10 @@ def train_and_predict(
             **model_oos_metrics[name],
         }
 
-    # Final Classifier fit for Prob(Up)
+    # Final Calibrated Classifier fit for Prob(Up)
     y_dir_all = (y_all > 0).astype(int)
     if y_dir_all.nunique() == 2:
-        final_clf = LGBMClassifier(
+        base_clf = LGBMClassifier(
             n_estimators=140,
             learning_rate=0.04,
             num_leaves=15,
@@ -252,6 +254,11 @@ def train_and_predict(
             verbose=-1,
             n_jobs=1,
         )
+        min_cls = int(y_dir_all.value_counts().min())
+        if len(X_all) >= 120 and min_cls >= 15:
+            final_clf = CalibratedClassifierCV(base_clf, method="sigmoid", cv=3)
+        else:
+            final_clf = base_clf
         final_clf.fit(X_all, y_dir_all)
         prob_up = float(final_clf.predict_proba(latest_X)[0, 1]) * 100.0
     else:
@@ -265,7 +272,7 @@ def train_and_predict(
     lower_95_price = float(current_price * np.exp(ens_log_ret + q025))
     upper_95_price = float(current_price * np.exp(ens_log_ret + q975))
 
-    # Feature importance from LightGBM
+    # Global feature importance + exact per-prediction TreeSHAP contributions
     lgbm_model = models["LightGBM"]
     importances = pd.DataFrame(
         {
@@ -277,6 +284,17 @@ def train_and_predict(
         importances["Importance %"] = (importances["Importance"] / importances["Importance"].sum()) * 100.0
     else:
         importances["Importance %"] = 0.0
+
+    raw_contrib = lgbm_model.predict(latest_X, pred_contrib=True)[0, :-1]
+    shap_df = pd.DataFrame(
+        {
+            "Feature": feature_names,
+            "SHAP Impact %": np.round((np.exp(raw_contrib) - 1.0) * 100.0, 3),
+            "Abs Impact": np.abs(raw_contrib),
+        }
+    ).sort_values("Abs Impact", ascending=False)
+    shap_df["Direction"] = np.where(shap_df["SHAP Impact %"] >= 0, "Bullish (+)", "Bearish (-)")
+    shap_df = shap_df.drop(columns=["Abs Impact"]).head(12).reset_index(drop=True)
 
     # OOS comparison DataFrame
     oos_frame = pd.DataFrame(
@@ -335,6 +353,7 @@ def train_and_predict(
         },
         oos_frame=oos_frame,
         feature_importance=importances.head(15).reset_index(drop=True),
+        shap_contributions=shap_df,
         forecast_path=forecast_path,
         signal_label=signal_label,
     )
